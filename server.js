@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomBytes, randomUUID, scryptSync, timingSafeEqual } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
+const express = require("express");
 
 const ROOT = __dirname;
 const DEFAULT_DATABASE = path.join(ROOT, "data", "marketplace.sqlite");
@@ -427,12 +428,11 @@ function sellerOrdersFor(db, sellerId) {
 }
 
 function sendJson(response, status, value, headers = {}) {
-  response.writeHead(status, {
+  response.status(status).set({
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     ...headers
-  });
-  response.end(JSON.stringify(value));
+  }).json(value);
 }
 
 function parseCookies(header = "") {
@@ -447,18 +447,8 @@ async function readJson(request) {
   if (!String(request.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
     throw new HttpError(415, "Send request data as JSON.");
   }
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 32 * 1024) throw new HttpError(413, "Request body is too large.");
-    chunks.push(chunk);
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new HttpError(400, "Request body must be valid JSON.");
-  }
+  if (request.body === undefined) throw new HttpError(400, "Request body must be valid JSON.");
+  return request.body;
 }
 
 function requiredText(value, label, maxLength) {
@@ -835,47 +825,69 @@ function createMarketplaceServer(options = {}) {
     throw new HttpError(404, "API route not found.");
   }
 
-  const server = http.createServer(async (request, response) => {
+  const app = express();
+  app.disable("x-powered-by");
+  app.use((request, response, next) => {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     response.setHeader("X-Frame-Options", "DENY");
-    try {
-      const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-      if (url.pathname.startsWith("/api/")) {
-        await handleApi(request, response, url);
-        return;
-      }
-      if (request.method !== "GET" && request.method !== "HEAD") throw new HttpError(405, "Method not allowed.");
-      if (url.pathname === "/healthz") {
-        response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-        response.end("ok");
-        return;
-      }
-      const knownFiles = new Map([
-        ["/", ["index.html", "text/html; charset=utf-8"]],
-        ["/index.html", ["index.html", "text/html; charset=utf-8"]],
-        ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
-        ["/styles.css", ["styles.css", "text/css; charset=utf-8"]]
-      ]);
-      const file = knownFiles.get(url.pathname);
-      if (!file) throw new HttpError(404, "Page not found.");
-      const body = await fs.promises.readFile(path.join(publicDirectory, file[0]));
-      response.writeHead(200, {
-        "Content-Type": file[1],
-        "Cache-Control": file[0] === "index.html" ? "no-cache" : "public, max-age=300"
-      });
-      response.end(request.method === "HEAD" ? undefined : body);
-    } catch (error) {
-      if (response.headersSent) {
-        response.destroy();
-        return;
-      }
-      const status = error instanceof HttpError ? error.status : 500;
-      if (status >= 500) console.error(error);
-      sendJson(response, status, { error: status === 500 ? "An unexpected server error occurred." : error.message });
-    }
+    next();
+  });
+  app.use(express.json({ limit: 32 * 1024 }));
+  app.use("/api/", (request, response, next) => {
+    const url = new URL(request.originalUrl, `http://${request.headers.host || "localhost"}`);
+    handleApi(request, response, url).catch(next);
   });
 
+  app.get("/healthz", (request, response) => {
+    response.status(200).set({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store"
+    }).send("ok");
+  });
+  const knownFiles = new Map([
+    ["/", ["index.html", "text/html; charset=utf-8"]],
+    ["/index.html", ["index.html", "text/html; charset=utf-8"]],
+    ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
+    ["/styles.css", ["styles.css", "text/css; charset=utf-8"]]
+  ]);
+  for (const [route, [fileName, contentType]] of knownFiles) {
+    app.get(route, (request, response, next) => {
+      fs.promises.readFile(path.join(publicDirectory, fileName)).then((body) => {
+        response.status(200).set({
+          "Content-Type": contentType,
+          "Cache-Control": fileName === "index.html" ? "no-cache" : "public, max-age=300"
+        }).send(body);
+      }).catch(next);
+    });
+  }
+  app.use((request, response, next) => {
+    if (request.path.startsWith("/api/")) return next(new HttpError(404, "API route not found."));
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return next(new HttpError(405, "Method not allowed."));
+    }
+    return next(new HttpError(404, "Page not found."));
+  });
+  app.use((error, request, response, next) => {
+    if (response.headersSent) return next(error);
+    let status = 500;
+    let message = "An unexpected server error occurred.";
+    if (error instanceof HttpError) {
+      status = error.status;
+      message = error.message;
+    } else if (error.type === "entity.too.large") {
+      status = 413;
+      message = "Request body is too large.";
+    } else if (error.type === "entity.parse.failed") {
+      status = 400;
+      message = "Request body must be valid JSON.";
+    } else {
+      console.error(error);
+    }
+    return response.status(status).set("Cache-Control", "no-store").json({ error: message });
+  });
+
+  const server = http.createServer(app);
   server.on("close", () => db.close());
   return server;
 }

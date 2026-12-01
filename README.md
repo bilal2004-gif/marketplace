@@ -1,16 +1,18 @@
 # Commonplace Marketplace
 
-A locally runnable multi-vendor marketplace demo. The Node.js server serves the frontend and persists accounts, listings, session carts, multi-seller orders, buyer delivery details, refund requests, and disputes in SQLite.
+A locally runnable multi-vendor marketplace demo. The Express server serves the frontend and API, while SQLite persists accounts, listings, session carts, multi-seller orders, buyer delivery details, refund requests, and disputes.
 
 ## Requirements
 
-- Node.js 24 or newer (`node:sqlite` is built in; no npm packages are required).
+- Node.js 24 or newer (`node:sqlite` is built in).
+- npm dependencies, including Express.
 
 ## Run locally
 
 From this directory:
 
 ```powershell
+npm install
 npm start
 ```
 
