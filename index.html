@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f6f5f1">
+    <title>Commonplace — good finds, from independent makers</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" id="site-brand" href="#" aria-label="Commonplace home">
+        <span class="brand-mark">c.</span>
+        <span class="brand-name">commonplace</span>
+      </a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <button class="nav-link active" data-view="shop">Discover</button>
+        <button class="nav-link" data-view="orders">Purchases</button>
+      </nav>
+      <div class="header-actions">
+        <span class="account-label" id="account-label" hidden></span>
+        <button class="sign-out-link" id="sign-out" hidden>Sign out</button>
+        <button class="manage-link" id="manage-orders" hidden>Seller orders</button>
+        <button class="manage-link" id="manage-listings" hidden>Your products</button>
+        <button class="sell-link" id="open-listing"><span id="open-listing-label">Sell on Commonplace</span> <span aria-hidden="true">↗</span></button>
+        <button class="cart-button" id="open-cart" aria-label="Open shopping basket">
+          <span class="bag-icon" aria-hidden="true">▱</span>
+          <span>Basket</span>
+          <span class="cart-count" id="cart-count">0</span>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section id="shop-view" class="view">
+        <section class="hero">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-dot"></span> A little more thoughtful</p>
+            <h1>Good finds.<br><em>Good people.</em></h1>
+            <p class="hero-description">A marketplace for the things you’ll keep — made and found by independent sellers.</p>
+            <a href="#marketplace" class="hero-cta">Explore the marketplace <span aria-hidden="true">↓</span></a>
+          </div>
+          <div class="hero-art" aria-label="Featured handcrafted ceramic vase">
+            <div class="hero-orbit orbit-one"></div>
+            <div class="hero-orbit orbit-two"></div>
+            <img src="https://images.unsplash.com/photo-1578749556568-bc2c40e68b61?auto=format&fit=crop&w=960&q=85" alt="Handmade sculptural ceramic vase">
+            <div class="hero-note"><span class="note-spark">✳</span><span>Made slowly,<br>loved for years.</span></div>
+            <div class="hero-index">OBJECTS WITH A STORY&nbsp; / &nbsp;01</div>
+          </div>
+          <div class="hero-bottom">
+            <span>Curated with care, from people who care.</span>
+            <span>Independent by nature <b>✳</b></span>
+          </div>
+        </section>
+
+        <section class="marketplace section-wrap" id="marketplace">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">The good stuff</p>
+              <h2>Find your new <em>favorite.</em></h2>
+            </div>
+            <label class="search-box">
+              <span aria-hidden="true">⌕</span>
+              <input id="search-input" type="search" placeholder="Search makers, objects..." aria-label="Search products">
+              <kbd>/</kbd>
+            </label>
+          </div>
+          <div class="market-tools">
+            <div class="category-list" id="category-list" aria-label="Filter by category"></div>
+            <label class="sort-control">Sort by
+              <select id="sort-select" aria-label="Sort products">
+                <option value="featured">Featured</option>
+                <option value="price-low">Price: low to high</option>
+                <option value="price-high">Price: high to low</option>
+                <option value="newest">Recently added</option>
+              </select>
+            </label>
+          </div>
+          <div class="results-line"><span id="results-count"></span><span>Thoughtful things, from independent sellers</span></div>
+          <div class="product-grid" id="product-grid"></div>
+          <div class="empty-state" id="empty-products" hidden>
+            <span class="empty-icon">⌕</span><h3>No finds just yet</h3><p>Try a different search or category.</p>
+            <button class="text-button" id="clear-filters">Clear filters <span>→</span></button>
+          </div>
+        </section>
+
+        <section class="seller-banner section-wrap">
+          <div class="seller-banner-icon">✳</div>
+          <div><p class="eyebrow">Your work belongs here</p><h2>Make something good?<br><em>We’d love to meet you.</em></h2></div>
+          <button class="button button-dark" id="banner-listing">Open your shop <span>↗</span></button>
+        </section>
+      </section>
+
+      <section id="orders-view" class="view orders-view" hidden>
+        <div class="orders-heading">
+          <p class="eyebrow">All in one place</p>
+          <h1>Your <em>purchases.</em></h1>
+          <p>See every item you’ve bought, grouped by order and seller.</p>
+        </div>
+        <div id="orders-list" class="orders-list"></div>
+        <div id="empty-orders" class="empty-state">
+          <span class="empty-icon">▱</span><h3>Your next favorite is out there</h3>
+          <p>When you place an order, we’ll keep everything together here.</p>
+          <button class="button button-dark" id="go-shopping">Explore the marketplace <span>→</span></button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <a class="brand footer-brand" href="#"><span class="brand-mark">c.</span><span class="brand-name">commonplace</span></a>
+      <p>Better things, from better places.</p>
+      <span>Independent looks good on you. <b>✳</b></span>
+    </footer>
+
+    <div class="overlay" id="overlay" hidden>
+      <section class="dialog" id="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+        <button class="dialog-close" id="dialog-close" aria-label="Close dialog">×</button>
+        <div id="dialog-content"></div>
+      </section>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

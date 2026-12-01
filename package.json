@@ -1,0 +1,14 @@
+{
+  "name": "commonplace-marketplace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A multi-vendor marketplace demo with a Node.js and SQLite backend",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test"
+  }
+}
