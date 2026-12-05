@@ -1,19 +1,22 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
+const { randomUUID } = require("node:crypto");
 const test = require("node:test");
+const { MongoClient } = require("mongodb");
 const { createMarketplaceServer } = require("./server");
 
 test("persists isolated multi-seller orders and seller-specific cases", async (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "commonplace-test-"));
-  const server = createMarketplaceServer({ databasePath: path.join(directory, "test.sqlite") });
+  const client = new MongoClient(process.env.MONGODB_TEST_URI || "mongodb://127.0.0.1:27017");
+  await client.connect();
+  const database = client.db(`commonplace_test_${randomUUID().replace(/-/g, "")}`);
+  const server = createMarketplaceServer({ db: database });
+  await server.ready;
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    fs.rmSync(directory, { recursive: true, force: true });
+    await database.dropDatabase();
+    await client.close();
   });
 
   const address = server.address();

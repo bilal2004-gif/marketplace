@@ -4,11 +4,12 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomBytes, randomUUID, scryptSync, timingSafeEqual } = require("node:crypto");
-const { DatabaseSync } = require("node:sqlite");
+const { MongoClient } = require("mongodb");
 const express = require("express");
 
 const ROOT = __dirname;
-const DEFAULT_DATABASE = path.join(ROOT, "data", "marketplace.sqlite");
+const DEFAULT_DATABASE_NAME = "commonplace_marketplace";
+const DEFAULT_MONGODB_URI = "mongodb://127.0.0.1:27017";
 const CATEGORIES = new Set(["Home", "Accessories", "Furniture", "Wellness", "Clothing", "Art & paper"]);
 const CURRENCY_DISPLAY_NAMES = new Intl.DisplayNames(["en"], { type: "currency" });
 const CURRENCIES = Intl.supportedValuesOf("currency").map((code) => ({
@@ -47,229 +48,30 @@ class HttpError extends Error {
   }
 }
 
-function createDatabase(databasePath) {
-  fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-  const db = new DatabaseSync(databasePath);
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      password_salt TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('buyer', 'seller')),
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      created_at TEXT NOT NULL,
-      user_id TEXT REFERENCES users(id)
-    );
-    CREATE TABLE IF NOT EXISTS products (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      seller TEXT NOT NULL,
-      price_cents INTEGER NOT NULL CHECK (price_cents > 0),
-      category TEXT NOT NULL,
-      badge TEXT NOT NULL,
-      image TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      seller_user_id TEXT REFERENCES users(id),
-      currency TEXT NOT NULL DEFAULT 'USD'
-    );
-    CREATE TABLE IF NOT EXISTS carts (
-      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      product_id TEXT NOT NULL REFERENCES products(id),
-      quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 99),
-      PRIMARY KEY (session_id, product_id)
-    );
-    CREATE TABLE IF NOT EXISTS orders (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL REFERENCES sessions(id),
-      total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
-      created_at TEXT NOT NULL,
-      buyer_user_id TEXT REFERENCES users(id),
-      buyer_name TEXT,
-      buyer_email TEXT,
-      buyer_phone TEXT,
-      shipping_address TEXT,
-      shipping_city TEXT,
-      shipping_region TEXT,
-      shipping_postal_code TEXT,
-      shipping_country TEXT
-    );
-    CREATE TABLE IF NOT EXISTS seller_orders (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-      seller_user_id TEXT REFERENCES users(id),
-      seller TEXT NOT NULL,
-      total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
-      currency TEXT NOT NULL DEFAULT 'USD',
-      status TEXT NOT NULL DEFAULT 'placed'
-    );
-    CREATE TABLE IF NOT EXISTS order_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      seller_order_id INTEGER NOT NULL REFERENCES seller_orders(id) ON DELETE CASCADE,
-      product_id TEXT NOT NULL REFERENCES products(id),
-      title TEXT NOT NULL,
-      unit_price_cents INTEGER NOT NULL,
-      quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 99),
-      currency TEXT NOT NULL DEFAULT 'USD'
-    );
-    CREATE TABLE IF NOT EXISTS order_totals (
-      order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-      currency TEXT NOT NULL,
-      total_minor_units INTEGER NOT NULL CHECK (total_minor_units >= 0),
-      PRIMARY KEY (order_id, currency)
-    );
-    CREATE TABLE IF NOT EXISTS cases (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      seller_order_id INTEGER NOT NULL UNIQUE REFERENCES seller_orders(id) ON DELETE CASCADE,
-      type TEXT NOT NULL CHECK (type IN ('refund', 'dispute')),
-      reason TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS orders_session_created ON orders(session_id, created_at);
-    CREATE INDEX IF NOT EXISTS seller_orders_order ON seller_orders(order_id);
-    CREATE INDEX IF NOT EXISTS order_items_seller_order ON order_items(seller_order_id);
-  `);
-
-  const ensureColumn = (table, column, definition) => {
-    const columns = db.prepare(`PRAGMA table_info(${table})`).all();
-    if (!columns.some((entry) => entry.name === column)) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-    }
-  };
-  ensureColumn("sessions", "user_id", "TEXT REFERENCES users(id)");
-  ensureColumn("products", "seller_user_id", "TEXT REFERENCES users(id)");
-  ensureColumn("products", "currency", "TEXT NOT NULL DEFAULT 'USD'");
-  ensureColumn("seller_orders", "seller_user_id", "TEXT REFERENCES users(id)");
-  ensureColumn("seller_orders", "currency", "TEXT NOT NULL DEFAULT 'USD'");
-  ensureColumn("order_items", "currency", "TEXT NOT NULL DEFAULT 'USD'");
-  ensureColumn("orders", "buyer_user_id", "TEXT REFERENCES users(id)");
-  for (const column of ["buyer_name", "buyer_email", "buyer_phone", "shipping_address", "shipping_city", "shipping_region", "shipping_postal_code", "shipping_country"]) {
-    ensureColumn("orders", column, "TEXT");
-  }
-  const restrictedCurrencySchema = ["products", "seller_orders", "order_items", "order_totals"].some((table) => {
-    const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
-    return schema && /CHECK\s*\(\s*currency\s+IN\s*\(\s*'USD'\s*,\s*'INR'\s*\)\s*\)/i.test(schema.sql);
-  });
-  if (restrictedCurrencySchema) {
-    db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE");
-    try {
-      db.exec(`
-        CREATE TABLE products_currency_migration (
-          id TEXT PRIMARY KEY,
-          title TEXT NOT NULL,
-          seller TEXT NOT NULL,
-          price_cents INTEGER NOT NULL CHECK (price_cents > 0),
-          category TEXT NOT NULL,
-          badge TEXT NOT NULL,
-          image TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          seller_user_id TEXT REFERENCES users(id),
-          currency TEXT NOT NULL DEFAULT 'USD'
-        );
-        CREATE TABLE seller_orders_currency_migration (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-          seller_user_id TEXT REFERENCES users(id),
-          seller TEXT NOT NULL,
-          total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
-          currency TEXT NOT NULL DEFAULT 'USD',
-          status TEXT NOT NULL DEFAULT 'placed'
-        );
-        CREATE TABLE order_items_currency_migration (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          seller_order_id INTEGER NOT NULL REFERENCES seller_orders_currency_migration(id) ON DELETE CASCADE,
-          product_id TEXT NOT NULL REFERENCES products_currency_migration(id),
-          title TEXT NOT NULL,
-          unit_price_cents INTEGER NOT NULL,
-          quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 99),
-          currency TEXT NOT NULL DEFAULT 'USD'
-        );
-        CREATE TABLE order_totals_currency_migration (
-          order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-          currency TEXT NOT NULL,
-          total_minor_units INTEGER NOT NULL CHECK (total_minor_units >= 0),
-          PRIMARY KEY (order_id, currency)
-        );
-        INSERT INTO products_currency_migration
-          SELECT id, title, seller, price_cents, category, badge, image, created_at, seller_user_id, currency
-          FROM products;
-        INSERT INTO seller_orders_currency_migration
-          SELECT id, order_id, seller_user_id, seller, total_cents, currency, status FROM seller_orders;
-        INSERT INTO order_items_currency_migration
-          SELECT id, seller_order_id, product_id, title, unit_price_cents, quantity, currency FROM order_items;
-        INSERT INTO order_totals_currency_migration
-          SELECT order_id, currency, total_minor_units FROM order_totals;
-        DROP TABLE order_items;
-        DROP TABLE seller_orders;
-        DROP TABLE products;
-        DROP TABLE order_totals;
-        ALTER TABLE products_currency_migration RENAME TO products;
-        ALTER TABLE seller_orders_currency_migration RENAME TO seller_orders;
-        ALTER TABLE order_items_currency_migration RENAME TO order_items;
-        ALTER TABLE order_totals_currency_migration RENAME TO order_totals;
-      `);
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    } finally {
-      db.exec("PRAGMA foreign_keys = ON");
-    }
-  }
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS seller_orders_order ON seller_orders(order_id);
-    CREATE INDEX IF NOT EXISTS order_items_seller_order ON order_items(seller_order_id);
-  `);
-  db.exec("CREATE INDEX IF NOT EXISTS orders_buyer_created ON orders(buyer_user_id, created_at)");
-  db.exec("CREATE INDEX IF NOT EXISTS seller_orders_seller ON seller_orders(seller_user_id, order_id)");
-  db.exec(`
-    UPDATE seller_orders
-    SET seller_user_id = (
-      SELECT MIN(p.seller_user_id)
-      FROM order_items oi
-      JOIN products p ON p.id = oi.product_id
-      WHERE oi.seller_order_id = seller_orders.id
-    )
-    WHERE seller_user_id IS NULL
-      AND (
-        SELECT COUNT(DISTINCT p.seller_user_id)
-        FROM order_items oi
-        JOIN products p ON p.id = oi.product_id
-        WHERE oi.seller_order_id = seller_orders.id
-      ) = 1
-      AND NOT EXISTS (
-        SELECT 1
-        FROM order_items oi
-        JOIN products p ON p.id = oi.product_id
-        WHERE oi.seller_order_id = seller_orders.id AND p.seller_user_id IS NULL
-      )
-  `);
-
-  const count = db.prepare("SELECT COUNT(*) AS count FROM products").get().count;
-  if (count === 0) {
-    const insert = db.prepare(`
-      INSERT INTO products (id, title, seller, price_cents, category, badge, image, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+async function initializeDatabase(db) {
+  await Promise.all([
+    db.collection("users").createIndex({ email: 1 }, { unique: true }),
+    db.collection("sessions").createIndex({ id: 1 }, { unique: true }),
+    db.collection("products").createIndex({ id: 1 }, { unique: true }),
+    db.collection("orders").createIndex({ id: 1 }, { unique: true }),
+    db.collection("orders").createIndex({ buyerUserId: 1, createdAt: -1 }),
+    db.collection("orders").createIndex({ "sellers.sellerUserId": 1, createdAt: -1 })
+  ]);
+  const products = db.collection("products");
+  if (await products.countDocuments() === 0) {
     const now = Date.now();
-    db.exec("BEGIN");
-    try {
-      SEED_PRODUCTS.forEach((product, index) => {
-        insert.run(...product, new Date(now + index).toISOString());
-      });
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      db.close();
-      throw error;
-    }
+    await products.insertMany(SEED_PRODUCTS.map((product, index) => ({
+      id: product[0],
+      title: product[1],
+      seller: product[2],
+      priceCents: product[3],
+      currency: "USD",
+      category: product[4],
+      badge: product[5],
+      image: product[6],
+      createdAt: new Date(now + index).toISOString(),
+      sellerUserId: null
+    })));
   }
   return db;
 }
@@ -279,152 +81,97 @@ function publicProduct(row) {
     id: row.id,
     title: row.title,
     seller: row.seller,
-    price: row.price_cents / currencyFactor(row.currency || "USD"),
+    price: row.priceCents / currencyFactor(row.currency || "USD"),
     currency: row.currency || "USD",
     category: row.category,
     badge: row.badge,
     image: row.image,
-    added: Date.parse(row.created_at)
+    added: Date.parse(row.createdAt)
   };
 }
 
-function productList(db) {
-  return db.prepare("SELECT * FROM products ORDER BY created_at DESC").all().map(publicProduct);
+async function productList(db) {
+  const rows = await db.collection("products").find().sort({ createdAt: -1 }).toArray();
+  return rows.map(publicProduct);
 }
 
-function cartFor(db, sessionId) {
-  const rows = db.prepare("SELECT product_id, quantity FROM carts WHERE session_id = ?").all(sessionId);
-  return Object.fromEntries(rows.map((row) => [row.product_id, row.quantity]));
+async function sessionFor(db, sessionId) {
+  return db.collection("sessions").findOne({ id: sessionId });
 }
 
-function ordersFor(db, userId) {
-  const orders = db.prepare(`
-    SELECT id, total_cents, created_at, buyer_name, buyer_email, buyer_phone,
-           shipping_address, shipping_city, shipping_region, shipping_postal_code, shipping_country
-    FROM orders WHERE buyer_user_id = ? ORDER BY created_at DESC
-  `).all(userId);
-  const sellerOrders = db.prepare(`
-    SELECT so.id, so.order_id, so.seller, so.seller_user_id, so.total_cents, so.currency, so.status,
-           c.type AS case_type, c.reason AS case_reason
-    FROM seller_orders so
-    LEFT JOIN cases c ON c.seller_order_id = so.id
-    WHERE so.order_id = ?
-    ORDER BY so.id
-  `);
-  const orderItems = db.prepare(`
-    SELECT title, unit_price_cents, quantity, currency
-    FROM order_items WHERE seller_order_id = ? ORDER BY id
-  `);
-  const orderTotals = db.prepare(`
-    SELECT currency, total_minor_units
-    FROM order_totals WHERE order_id = ? ORDER BY currency
-  `);
-  return orders.map((order) => {
-    const sellerRows = sellerOrders.all(order.id);
-    const sellers = sellerRows.map((sellerOrder) => ({
-      id: sellerOrder.id,
-      seller: sellerOrder.seller,
-      total: sellerOrder.total_cents / currencyFactor(sellerOrder.currency),
-      currency: sellerOrder.currency,
-      status: displaySellerOrderStatus(sellerOrder),
-      note: sellerOrder.case_reason,
-      items: orderItems.all(sellerOrder.id).map((item) => ({
-        title: item.title,
-        price: item.unit_price_cents / currencyFactor(item.currency),
-        quantity: item.quantity,
-        currency: item.currency
-      }))
-    }));
-    const sellerCount = new Set(sellerRows.map((seller) =>
-      seller.seller_user_id || `legacy:${seller.seller}`
-    )).size;
-    const savedTotals = orderTotals.all(order.id);
-    const derivedTotals = new Map();
-    sellerRows.forEach((seller) => {
-      derivedTotals.set(seller.currency,
-        (derivedTotals.get(seller.currency) || 0) + seller.total_cents);
-    });
-    const currencyTotals = savedTotals.length
-      ? savedTotals.map((total) => ({
-        currency: total.currency,
-        total: total.total_minor_units / currencyFactor(total.currency)
-      }))
-      : derivedTotals.size
-        ? Array.from(derivedTotals, ([currency, total]) => ({
-          currency, total: total / currencyFactor(currency)
-        }))
-        : [{ currency: "USD", total: order.total_cents / currencyFactor("USD") }];
-    return {
-      id: order.id,
-      createdAt: order.created_at,
-      total: currencyTotals.length === 1 ? currencyTotals[0].total : null,
-      currencyTotals,
-      sellerCount,
-      buyer: {
-        name: order.buyer_name,
-        email: order.buyer_email,
-        phone: order.buyer_phone,
-        address: order.shipping_address,
-        city: order.shipping_city,
-        region: order.shipping_region,
-        postalCode: order.shipping_postal_code,
-        country: order.shipping_country
-      },
-      sellers
-    };
-  });
+async function cartFor(db, sessionId) {
+  const session = await sessionFor(db, sessionId);
+  return session?.cart || {};
+}
+
+function publicSellerOrder(sellerOrder) {
+  return {
+    id: sellerOrder.id,
+    seller: sellerOrder.seller,
+    total: sellerOrder.totalCents / currencyFactor(sellerOrder.currency),
+    currency: sellerOrder.currency,
+    status: displaySellerOrderStatus(sellerOrder),
+    note: sellerOrder.caseReason || null,
+    items: sellerOrder.items.map((item) => ({
+      title: item.title,
+      price: item.priceCents / currencyFactor(item.currency),
+      quantity: item.quantity,
+      currency: item.currency
+    }))
+  };
 }
 
 function displaySellerOrderStatus(order) {
-  if (order.case_type === "refund") return "Refund requested";
-  if (order.case_type === "dispute") return "Dispute open";
+  if (order.caseType === "refund") return "Refund requested";
+  if (order.caseType === "dispute") return "Dispute open";
   if (order.status === "approved") return "Approved";
   if (order.status === "delivered") return "Delivered";
   return "Order placed";
 }
 
-function sellerOrdersFor(db, sellerId) {
-  const rows = db.prepare(`
-    SELECT so.id, so.order_id, so.seller, so.total_cents, so.currency, so.status,
-           o.created_at, o.buyer_name, o.buyer_email, o.buyer_phone,
-           o.shipping_address, o.shipping_city, o.shipping_region,
-           o.shipping_postal_code, o.shipping_country,
-           c.type AS case_type, c.reason AS case_reason
-    FROM seller_orders so
-    JOIN orders o ON o.id = so.order_id
-    LEFT JOIN cases c ON c.seller_order_id = so.id
-    WHERE so.seller_user_id = ?
-    ORDER BY o.created_at DESC, so.id
-  `).all(sellerId);
-  const items = db.prepare(`
-    SELECT title, unit_price_cents, quantity, currency
-    FROM order_items WHERE seller_order_id = ? ORDER BY id
-  `);
-  return rows.map((row) => ({
-    id: row.id,
-    orderId: row.order_id,
-    createdAt: row.created_at,
-    total: row.total_cents / currencyFactor(row.currency),
-    currency: row.currency,
-    status: displaySellerOrderStatus(row),
-    note: row.case_reason,
-    buyer: {
-      name: row.buyer_name,
-      email: row.buyer_email,
-      phone: row.buyer_phone,
-      address: row.shipping_address,
-      city: row.shipping_city,
-      region: row.shipping_region,
-      postalCode: row.shipping_postal_code,
-      country: row.shipping_country
-    },
-    items: items.all(row.id).map((item) => ({
-      title: item.title,
-      price: item.unit_price_cents / currencyFactor(item.currency),
-      quantity: item.quantity,
-      currency: item.currency
-    }))
+function publicOrder(order) {
+  const sellers = order.sellers.map(publicSellerOrder);
+  const sellerCount = new Set(order.sellers.map((seller) =>
+    seller.sellerUserId || `legacy:${seller.seller}`
+  )).size;
+  const currencyTotals = order.currencyTotals.map(({ currency, totalCents }) => ({
+    currency,
+    total: totalCents / currencyFactor(currency)
   }));
+  return {
+    id: order.id,
+    createdAt: order.createdAt,
+    total: currencyTotals.length === 1 ? currencyTotals[0].total : null,
+    currencyTotals,
+    sellerCount,
+    buyer: { ...order.buyer },
+    sellers
+  };
+}
+
+async function ordersFor(db, userId) {
+  const orders = await db.collection("orders").find({ buyerUserId: userId }).sort({ createdAt: -1 }).toArray();
+  return orders.map(publicOrder);
+}
+
+async function sellerOrdersFor(db, sellerId) {
+  const orders = await db.collection("orders")
+    .find({ "sellers.sellerUserId": sellerId })
+    .sort({ createdAt: -1 })
+    .toArray();
+  const result = [];
+  for (const order of orders) {
+    for (const sellerOrder of order.sellers) {
+      if (sellerOrder.sellerUserId !== sellerId) continue;
+      result.push({
+        ...publicSellerOrder(sellerOrder),
+        orderId: order.id,
+        createdAt: order.createdAt,
+        buyer: { ...order.buyer }
+      });
+    }
+  }
+  return result;
 }
 
 function sendJson(response, status, value, headers = {}) {
@@ -487,73 +234,83 @@ function productDetails(body) {
   if (!CURRENCY_CODES.has(currency)) throw new HttpError(400, "Choose a supported currency.");
   const priceCents = Math.round(price * currencyFactor(currency));
   if (priceCents < 1) throw new HttpError(400, "Price is below the minimum for this currency.");
-  return {
-    title,
-    category,
-    priceCents,
-    currency,
-    image: imageUrl(body.image)
-  };
+  return { title, category, priceCents, currency, image: imageUrl(body.image) };
 }
 
 function createMarketplaceServer(options = {}) {
-  const databasePath = options.databasePath || DEFAULT_DATABASE;
   const publicDirectory = path.resolve(options.publicDirectory || ROOT);
-  const db = createDatabase(databasePath);
+  const client = options.db ? null : new MongoClient(
+    options.mongoUri || process.env.MONGODB_URI || DEFAULT_MONGODB_URI
+  );
+  const databasePromise = (async () => {
+    const db = options.db || (await client.connect()).db(
+      options.databaseName || process.env.MONGODB_DB_NAME || DEFAULT_DATABASE_NAME
+    );
+    return initializeDatabase(db);
+  })();
+  databasePromise.catch(() => {});
 
   function setSessionCookie(request, response, sessionId) {
     const secure = request.socket.encrypted ? "; Secure" : "";
     response.setHeader("Set-Cookie", `marketplace_session=${sessionId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`);
   }
 
-  function getSession(request, response) {
-    const cookies = parseCookies(request.headers.cookie);
-    const existing = cookies.marketplace_session;
-    if (existing && /^[0-9a-f-]{36}$/i.test(existing) &&
-        db.prepare("SELECT id FROM sessions WHERE id = ?").get(existing)) {
+  async function getSession(db, request, response) {
+    const sessions = db.collection("sessions");
+    const existing = parseCookies(request.headers.cookie).marketplace_session;
+    if (existing && /^[0-9a-f-]{36}$/i.test(existing) && await sessions.findOne({ id: existing })) {
       return existing;
     }
     const id = randomUUID();
-    db.prepare("INSERT INTO sessions (id, created_at) VALUES (?, ?)").run(id, new Date().toISOString());
+    await sessions.insertOne({ id, createdAt: new Date().toISOString(), userId: null, cart: {} });
     setSessionCookie(request, response, id);
     return id;
   }
 
-  function establishSession(request, response, userId) {
+  async function establishSession(db, request, response, userId) {
     const id = randomUUID();
-    db.prepare("INSERT INTO sessions (id, created_at, user_id) VALUES (?, ?, ?)")
-      .run(id, new Date().toISOString(), userId);
+    await db.collection("sessions").insertOne({
+      id,
+      createdAt: new Date().toISOString(),
+      userId,
+      cart: {}
+    });
     setSessionCookie(request, response, id);
   }
 
-  function accountFor(sessionId) {
-    const row = db.prepare(`
-      SELECT u.id, u.name, u.email, u.role
-      FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.id = ?
-    `).get(sessionId);
-    return row || null;
+  async function accountFor(db, sessionId) {
+    const session = await sessionFor(db, sessionId);
+    if (!session?.userId) return null;
+    const user = await db.collection("users").findOne(
+      { id: session.userId },
+      { projection: { id: 1, name: 1, email: 1, role: 1, _id: 0 } }
+    );
+    return user || null;
   }
 
-  function requireRole(sessionId, role) {
-    const account = accountFor(sessionId);
+  async function requireRole(db, sessionId, role) {
+    const account = await accountFor(db, sessionId);
     if (!account) throw new HttpError(401, "Please sign in to continue.");
     if (account.role !== role) throw new HttpError(403, `This action is only available to ${role}s.`);
     return account;
   }
 
-  async function handleApi(request, response, url) {
+  async function handleApi(request, response, url, db) {
     const method = request.method || "GET";
     if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && request.headers.origin) {
       const requestOrigin = new URL(url, `http://${request.headers.host || "localhost"}`).origin;
       if (request.headers.origin !== requestOrigin) throw new HttpError(403, "Cross-origin requests are not allowed.");
     }
-    const sessionId = getSession(request, response);
+    const sessionId = await getSession(db, request, response);
     const route = url.pathname;
+    const users = db.collection("users");
+    const products = db.collection("products");
+    const sessions = db.collection("sessions");
+    const orders = db.collection("orders");
 
     if (method === "POST" && route === "/api/auth/register") {
       const body = await readJson(request);
-      if (accountFor(sessionId)) throw new HttpError(409, "Sign out before creating another account.");
+      if (await accountFor(db, sessionId)) throw new HttpError(409, "Sign out before creating another account.");
       const name = requiredText(body.name, "Name", 80);
       if (!validEmail(body.email)) throw new HttpError(400, "Enter a valid email address.");
       const email = body.email.trim().toLowerCase();
@@ -561,140 +318,135 @@ function createMarketplaceServer(options = {}) {
         throw new HttpError(400, "Password must be between 8 and 128 characters.");
       }
       if (!["buyer", "seller"].includes(body.role)) throw new HttpError(400, "Choose buyer or seller.");
-      if (db.prepare("SELECT id FROM users WHERE email = ?").get(email)) {
-        throw new HttpError(409, "An account with that email already exists.");
-      }
       const id = randomUUID();
       const salt = randomBytes(16).toString("hex");
       const passwordHash = scryptSync(body.password, salt, 64).toString("hex");
-      db.prepare(`
-        INSERT INTO users (id, name, email, password_salt, password_hash, role, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(id, name, email, salt, passwordHash, body.role, new Date().toISOString());
-      establishSession(request, response, id);
+      try {
+        await users.insertOne({
+          id, name, email, passwordSalt: salt, passwordHash,
+          role: body.role, createdAt: new Date().toISOString()
+        });
+      } catch (error) {
+        if (error.code === 11000) throw new HttpError(409, "An account with that email already exists.");
+        throw error;
+      }
+      await establishSession(db, request, response, id);
       return sendJson(response, 201, { account: { id, name, email, role: body.role } });
     }
     if (method === "POST" && route === "/api/auth/login") {
       const body = await readJson(request);
-      if (accountFor(sessionId)) throw new HttpError(409, "You are already signed in.");
+      if (await accountFor(db, sessionId)) throw new HttpError(409, "You are already signed in.");
       if (!validEmail(body.email) || typeof body.password !== "string" || body.password.length > 128 ||
           !["buyer", "seller"].includes(body.role)) {
         throw new HttpError(400, "Enter your email, password, and account type.");
       }
-      const user = db.prepare("SELECT * FROM users WHERE email = ?").get(body.email.trim().toLowerCase());
-      const attemptedHash = scryptSync(body.password, user ? user.password_salt : "commonplace-invalid-login", 64);
-      const validPassword = user && timingSafeEqual(attemptedHash, Buffer.from(user.password_hash, "hex"));
+      const user = await users.findOne({ email: body.email.trim().toLowerCase() });
+      const attemptedHash = scryptSync(body.password, user ? user.passwordSalt : "commonplace-invalid-login", 64);
+      const validPassword = user && timingSafeEqual(attemptedHash, Buffer.from(user.passwordHash, "hex"));
       if (!validPassword || user.role !== body.role) throw new HttpError(401, "Email, password, or account type is incorrect.");
-      establishSession(request, response, user.id);
+      await establishSession(db, request, response, user.id);
       return sendJson(response, 200, { account: { id: user.id, name: user.name, email: user.email, role: user.role } });
     }
     if (method === "POST" && route === "/api/auth/logout") {
-      db.prepare("UPDATE sessions SET user_id = NULL WHERE id = ?").run(sessionId);
-      db.prepare("DELETE FROM carts WHERE session_id = ?").run(sessionId);
+      await sessions.updateOne({ id: sessionId }, { $set: { userId: null, cart: {} } });
       return sendJson(response, 200, { account: null });
     }
 
     if (method === "GET" && route === "/api/bootstrap") {
-      const account = accountFor(sessionId);
+      const account = await accountFor(db, sessionId);
       return sendJson(response, 200, {
-        products: productList(db),
+        products: await productList(db),
         currencies: CURRENCIES,
         account,
-        cart: account && account.role === "buyer" ? cartFor(db, sessionId) : {},
-        orders: account && account.role === "buyer" ? ordersFor(db, account.id) : []
+        cart: account?.role === "buyer" ? await cartFor(db, sessionId) : {},
+        orders: account?.role === "buyer" ? await ordersFor(db, account.id) : []
       });
     }
     if (method === "GET" && route === "/api/products") {
-      return sendJson(response, 200, { products: productList(db) });
+      return sendJson(response, 200, { products: await productList(db) });
     }
     if (method === "GET" && route === "/api/seller/products") {
-      const seller = requireRole(sessionId, "seller");
-      const products = db.prepare(`
-        SELECT * FROM products WHERE seller_user_id = ? ORDER BY created_at DESC
-      `).all(seller.id).map(publicProduct);
-      return sendJson(response, 200, { products });
+      const seller = await requireRole(db, sessionId, "seller");
+      const rows = await products.find({ sellerUserId: seller.id }).sort({ createdAt: -1 }).toArray();
+      return sendJson(response, 200, { products: rows.map(publicProduct) });
     }
     if (method === "GET" && route === "/api/seller/orders") {
-      const seller = requireRole(sessionId, "seller");
-      return sendJson(response, 200, { orders: sellerOrdersFor(db, seller.id) });
+      const seller = await requireRole(db, sessionId, "seller");
+      return sendJson(response, 200, { orders: await sellerOrdersFor(db, seller.id) });
     }
     if (method === "GET" && route === "/api/cart") {
-      requireRole(sessionId, "buyer");
-      return sendJson(response, 200, { cart: cartFor(db, sessionId) });
+      await requireRole(db, sessionId, "buyer");
+      return sendJson(response, 200, { cart: await cartFor(db, sessionId) });
     }
     if (method === "GET" && route === "/api/orders") {
-      const buyer = requireRole(sessionId, "buyer");
-      return sendJson(response, 200, { orders: ordersFor(db, buyer.id) });
+      const buyer = await requireRole(db, sessionId, "buyer");
+      return sendJson(response, 200, { orders: await ordersFor(db, buyer.id) });
     }
     if (method === "POST" && route === "/api/products") {
-      const sellerAccount = requireRole(sessionId, "seller");
-      const body = await readJson(request);
-      const details = productDetails(body);
-      const id = randomUUID();
-      const createdAt = new Date().toISOString();
-      db.prepare(`
-        INSERT INTO products (id, title, seller, price_cents, category, badge, image, created_at, seller_user_id, currency)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, details.title, sellerAccount.name, details.priceCents, details.category, "NEW FROM A SELLER",
-        details.image, createdAt, sellerAccount.id, details.currency);
-      const row = db.prepare("SELECT * FROM products WHERE id = ?").get(id);
-      return sendJson(response, 201, { product: publicProduct(row) });
+      const sellerAccount = await requireRole(db, sessionId, "seller");
+      const details = productDetails(await readJson(request));
+      const product = {
+        id: randomUUID(),
+        ...details,
+        seller: sellerAccount.name,
+        badge: "NEW FROM A SELLER",
+        createdAt: new Date().toISOString(),
+        sellerUserId: sellerAccount.id
+      };
+      await products.insertOne(product);
+      return sendJson(response, 201, { product: publicProduct(product) });
     }
     const productMatch = route.match(/^\/api\/products\/([^/]+)$/);
     if (method === "PATCH" && productMatch) {
-      const seller = requireRole(sessionId, "seller");
+      const seller = await requireRole(db, sessionId, "seller");
       const productId = decodeURIComponent(productMatch[1]);
-      if (!db.prepare("SELECT id FROM products WHERE id = ? AND seller_user_id = ?").get(productId, seller.id)) {
-        throw new HttpError(404, "That listing was not found in your shop.");
-      }
       const details = productDetails(await readJson(request));
-      db.prepare(`
-        UPDATE products
-        SET title = ?, price_cents = ?, category = ?, image = ?, currency = ?
-        WHERE id = ? AND seller_user_id = ?
-      `).run(details.title, details.priceCents, details.category, details.image, details.currency, productId, seller.id);
-      const row = db.prepare("SELECT * FROM products WHERE id = ?").get(productId);
+      const result = await products.updateOne(
+        { id: productId, sellerUserId: seller.id },
+        { $set: details }
+      );
+      if (!result.matchedCount) throw new HttpError(404, "That listing was not found in your shop.");
+      const row = await products.findOne({ id: productId });
       return sendJson(response, 200, { product: publicProduct(row) });
     }
     if (method === "POST" && route === "/api/cart/items") {
-      requireRole(sessionId, "buyer");
+      await requireRole(db, sessionId, "buyer");
       const body = await readJson(request);
       const productId = requiredText(body.productId, "Product", 100);
-      if (!db.prepare("SELECT id FROM products WHERE id = ?").get(productId)) throw new HttpError(404, "That listing is no longer available.");
-      const existing = db.prepare("SELECT quantity FROM carts WHERE session_id = ? AND product_id = ?").get(sessionId, productId);
-      if (existing && existing.quantity >= 99) throw new HttpError(400, "You can add up to 99 of an item.");
-      db.prepare(`
-        INSERT INTO carts (session_id, product_id, quantity) VALUES (?, ?, 1)
-        ON CONFLICT (session_id, product_id) DO UPDATE SET quantity = quantity + 1
-      `).run(sessionId, productId);
-      return sendJson(response, 200, { cart: cartFor(db, sessionId) });
+      if (!await products.findOne({ id: productId }, { projection: { _id: 1 } })) {
+        throw new HttpError(404, "That listing is no longer available.");
+      }
+      const session = await sessionFor(db, sessionId);
+      const quantity = session.cart?.[productId] || 0;
+      if (quantity >= 99) throw new HttpError(400, "You can add up to 99 of an item.");
+      await sessions.updateOne({ id: sessionId }, { $set: { [`cart.${productId}`]: quantity + 1 } });
+      return sendJson(response, 200, { cart: await cartFor(db, sessionId) });
     }
     const cartItemMatch = route.match(/^\/api\/cart\/items\/([^/]+)$/);
     if (cartItemMatch && method === "PATCH") {
-      requireRole(sessionId, "buyer");
+      await requireRole(db, sessionId, "buyer");
       const productId = decodeURIComponent(cartItemMatch[1]);
       const body = await readJson(request);
       if (!Number.isInteger(body.quantity) || body.quantity < 0 || body.quantity > 99) {
         throw new HttpError(400, "Quantity must be a whole number between 0 and 99.");
       }
-      if (!db.prepare("SELECT product_id FROM carts WHERE session_id = ? AND product_id = ?").get(sessionId, productId)) {
-        throw new HttpError(404, "That item is not in your basket.");
-      }
+      const session = await sessionFor(db, sessionId);
+      if (!Object.hasOwn(session.cart || {}, productId)) throw new HttpError(404, "That item is not in your basket.");
       if (body.quantity === 0) {
-        db.prepare("DELETE FROM carts WHERE session_id = ? AND product_id = ?").run(sessionId, productId);
+        await sessions.updateOne({ id: sessionId }, { $unset: { [`cart.${productId}`]: "" } });
       } else {
-        db.prepare("UPDATE carts SET quantity = ? WHERE session_id = ? AND product_id = ?").run(body.quantity, sessionId, productId);
+        await sessions.updateOne({ id: sessionId }, { $set: { [`cart.${productId}`]: body.quantity } });
       }
-      return sendJson(response, 200, { cart: cartFor(db, sessionId) });
+      return sendJson(response, 200, { cart: await cartFor(db, sessionId) });
     }
     if (cartItemMatch && method === "DELETE") {
-      requireRole(sessionId, "buyer");
+      await requireRole(db, sessionId, "buyer");
       const productId = decodeURIComponent(cartItemMatch[1]);
-      db.prepare("DELETE FROM carts WHERE session_id = ? AND product_id = ?").run(sessionId, productId);
-      return sendJson(response, 200, { cart: cartFor(db, sessionId) });
+      await sessions.updateOne({ id: sessionId }, { $unset: { [`cart.${productId}`]: "" } });
+      return sendJson(response, 200, { cart: await cartFor(db, sessionId) });
     }
     if (method === "POST" && route === "/api/orders") {
-      const buyer = requireRole(sessionId, "buyer");
+      const buyer = await requireRole(db, sessionId, "buyer");
       const body = await readJson(request);
       const buyerName = requiredText(body.name, "Full name", 100);
       if (!validEmail(body.email)) throw new HttpError(400, "Enter a valid email address.");
@@ -705,81 +457,88 @@ function createMarketplaceServer(options = {}) {
       const shippingRegion = requiredText(body.region, "State / region", 80);
       const shippingPostalCode = requiredText(body.postalCode, "Postal code", 20);
       const shippingCountry = requiredText(body.country, "Country", 80);
-      const items = db.prepare(`
-        SELECT c.product_id, c.quantity, p.title, p.seller, p.seller_user_id, p.price_cents, p.currency
-        FROM carts c JOIN products p ON p.id = c.product_id
-        WHERE c.session_id = ? ORDER BY p.seller, p.id
-      `).all(sessionId);
-      if (!items.length) throw new HttpError(400, "Your basket is empty.");
+      const session = await sessionFor(db, sessionId);
+      const cart = session.cart || {};
+      const productIds = Object.keys(cart);
+      if (!productIds.length) throw new HttpError(400, "Your basket is empty.");
+      const foundProducts = await products.find({ id: { $in: productIds } }).sort({ seller: 1, id: 1 }).toArray();
+      const items = foundProducts.map((product) => ({
+        productId: product.id,
+        quantity: cart[product.id],
+        title: product.title,
+        seller: product.seller,
+        sellerUserId: product.sellerUserId || null,
+        priceCents: product.priceCents,
+        currency: product.currency || "USD"
+      }));
+      if (!items.length || items.length !== productIds.length) throw new HttpError(400, "A listing in your basket is no longer available.");
+
       const grouped = new Map();
       const totalsByCurrency = new Map();
       for (const item of items) {
-        const groupKey = JSON.stringify([item.seller_user_id || `legacy:${item.seller}`, item.currency]);
-        if (!grouped.has(groupKey)) {
-          grouped.set(groupKey, {
-            seller: item.seller,
-            sellerUserId: item.seller_user_id,
-            currency: item.currency,
-            items: []
-          });
-        }
+        const groupKey = JSON.stringify([item.sellerUserId || `legacy:${item.seller}`, item.currency]);
+        if (!grouped.has(groupKey)) grouped.set(groupKey, {
+          seller: item.seller, sellerUserId: item.sellerUserId, currency: item.currency, items: []
+        });
         grouped.get(groupKey).items.push(item);
         totalsByCurrency.set(item.currency,
-          (totalsByCurrency.get(item.currency) || 0) + item.price_cents * item.quantity);
+          (totalsByCurrency.get(item.currency) || 0) + item.priceCents * item.quantity);
       }
-      const totalCents = totalsByCurrency.size === 1 ? Array.from(totalsByCurrency.values())[0] : 0;
-      const orderId = `CP-${randomUUID().slice(0, 8).toUpperCase()}`;
-      const createdAt = new Date().toISOString();
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        db.prepare(`INSERT INTO orders (
-          id, session_id, total_cents, created_at, buyer_user_id, buyer_name, buyer_email, buyer_phone,
-          shipping_address, shipping_city, shipping_region, shipping_postal_code, shipping_country
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(orderId, sessionId, totalCents, createdAt, buyer.id, buyerName, buyerEmail, buyerPhone,
-            shippingAddress, shippingCity, shippingRegion, shippingPostalCode, shippingCountry);
-        const insertOrderTotal = db.prepare(`
-          INSERT INTO order_totals (order_id, currency, total_minor_units) VALUES (?, ?, ?)
-        `);
-        for (const [currency, total] of totalsByCurrency) {
-          insertOrderTotal.run(orderId, currency, total);
-        }
-        const insertSeller = db.prepare(`
-          INSERT INTO seller_orders (order_id, seller_user_id, seller, total_cents, currency)
-          VALUES (?, ?, ?, ?, ?)
-        `);
-        const insertItem = db.prepare(`
-          INSERT INTO order_items (seller_order_id, product_id, title, unit_price_cents, quantity, currency)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        for (const { seller, sellerUserId, currency, items: sellerItems } of grouped.values()) {
-          const sellerTotal = sellerItems.reduce((sum, item) => sum + item.price_cents * item.quantity, 0);
-          const sellerResult = insertSeller.run(orderId, sellerUserId, seller, sellerTotal, currency);
-          for (const item of sellerItems) {
-            insertItem.run(sellerResult.lastInsertRowid, item.product_id, item.title, item.price_cents, item.quantity, item.currency);
-          }
-        }
-        db.prepare("DELETE FROM carts WHERE session_id = ?").run(sessionId);
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
+      const sellerOrders = [];
+      for (const group of grouped.values()) {
+        const sellerTotalCents = group.items.reduce((sum, item) => sum + item.priceCents * item.quantity, 0);
+        const counterResult = await db.collection("counters").findOneAndUpdate(
+          { _id: "sellerOrderId" },
+          { $inc: { value: 1 } },
+          { upsert: true, returnDocument: "after", includeResultMetadata: false }
+        );
+        const counter = counterResult.value && typeof counterResult.value === "object"
+          ? counterResult.value
+          : counterResult;
+        sellerOrders.push({
+          id: counter.value,
+          seller: group.seller,
+          sellerUserId: group.sellerUserId,
+          totalCents: sellerTotalCents,
+          currency: group.currency,
+          status: "placed",
+          items: group.items.map((item) => ({
+            productId: item.productId,
+            title: item.title,
+            priceCents: item.priceCents,
+            quantity: item.quantity,
+            currency: item.currency
+          }))
+        });
       }
-      const order = ordersFor(db, buyer.id).find((item) => item.id === orderId);
-      return sendJson(response, 201, { order, cart: {} });
+      const order = {
+        id: `CP-${randomUUID().slice(0, 8).toUpperCase()}`,
+        buyerUserId: buyer.id,
+        createdAt: new Date().toISOString(),
+        totalCents: totalsByCurrency.size === 1 ? Array.from(totalsByCurrency.values())[0] : 0,
+        currencyTotals: Array.from(totalsByCurrency, ([currency, totalCents]) => ({ currency, totalCents })),
+        buyer: {
+          name: buyerName, email: buyerEmail, phone: buyerPhone,
+          address: shippingAddress, city: shippingCity, region: shippingRegion,
+          postalCode: shippingPostalCode, country: shippingCountry
+        },
+        sellers: sellerOrders
+      };
+      await orders.insertOne(order);
+      await sessions.updateOne({ id: sessionId }, { $set: { cart: {} } });
+      return sendJson(response, 201, { order: publicOrder(order), cart: {} });
     }
     const caseMatch = route.match(/^\/api\/seller-orders\/(\d+)\/cases$/);
     const sellerOrderStatusMatch = route.match(/^\/api\/seller-orders\/(\d+)\/status$/);
     if (method === "PATCH" && sellerOrderStatusMatch) {
-      const seller = requireRole(sessionId, "seller");
+      const seller = await requireRole(db, sessionId, "seller");
       const body = await readJson(request);
-      if (!["approved", "delivered"].includes(body.status)) {
-        throw new HttpError(400, "Choose approved or delivered.");
-      }
+      if (!["approved", "delivered"].includes(body.status)) throw new HttpError(400, "Choose approved or delivered.");
       const sellerOrderId = Number(sellerOrderStatusMatch[1]);
-      const sellerOrder = db.prepare(`
-        SELECT id, status FROM seller_orders WHERE id = ? AND seller_user_id = ?
-      `).get(sellerOrderId, seller.id);
+      const existing = await orders.findOne({
+        sellers: { $elemMatch: { id: sellerOrderId, sellerUserId: seller.id } }
+      });
+      const sellerOrder = existing?.sellers.find((entry) => entry.id === sellerOrderId);
       if (!sellerOrder) throw new HttpError(404, "That seller order was not found.");
       const expectedStatus = body.status === "approved" ? "placed" : "approved";
       if (sellerOrder.status !== expectedStatus) {
@@ -787,39 +546,59 @@ function createMarketplaceServer(options = {}) {
           ? "Only a newly placed order can be approved."
           : "Approve the order before marking it delivered.");
       }
-      db.prepare("UPDATE seller_orders SET status = ? WHERE id = ?").run(body.status, sellerOrderId);
-      const updatedSellerOrder = sellerOrdersFor(db, seller.id).find((order) => order.id === sellerOrderId);
-      return sendJson(response, 200, { sellerOrder: updatedSellerOrder });
+      const update = await orders.updateOne({
+        id: existing.id,
+        sellers: { $elemMatch: { id: sellerOrderId, sellerUserId: seller.id, status: expectedStatus } }
+      }, { $set: { "sellers.$.status": body.status } });
+      if (!update.modifiedCount) {
+        throw new HttpError(409, body.status === "approved"
+          ? "Only a newly placed order can be approved."
+          : "Approve the order before marking it delivered.");
+      }
+      const updated = await orders.findOne({ id: existing.id });
+      return sendJson(response, 200, {
+        sellerOrder: {
+          ...publicSellerOrder(updated.sellers.find((entry) => entry.id === sellerOrderId)),
+          orderId: updated.id,
+          createdAt: updated.createdAt,
+          buyer: { ...updated.buyer }
+        }
+      });
     }
     if (method === "POST" && caseMatch) {
-      const buyer = requireRole(sessionId, "buyer");
+      const buyer = await requireRole(db, sessionId, "buyer");
       const body = await readJson(request);
       if (!["refund", "dispute"].includes(body.type)) throw new HttpError(400, "Choose refund or dispute.");
       const reason = requiredText(body.reason, "Reason", 500);
       if (reason.length < 5) throw new HttpError(400, "Please provide at least 5 characters.");
       const sellerOrderId = Number(caseMatch[1]);
-      const sellerOrder = db.prepare(`
-        SELECT so.id, so.status FROM seller_orders so
-        JOIN orders o ON o.id = so.order_id
-        WHERE so.id = ? AND o.buyer_user_id = ?
-      `).get(sellerOrderId, buyer.id);
+      const order = await orders.findOne({
+        buyerUserId: buyer.id,
+        sellers: { $elemMatch: { id: sellerOrderId } }
+      });
+      const sellerOrder = order?.sellers.find((entry) => entry.id === sellerOrderId);
       if (!sellerOrder) throw new HttpError(404, "That seller order was not found.");
-      if (sellerOrder.status !== "placed") throw new HttpError(409, "This order is no longer eligible for a refund or dispute request.");
-      const createdAt = new Date().toISOString();
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        db.prepare("INSERT INTO cases (seller_order_id, type, reason, created_at) VALUES (?, ?, ?, ?)")
-          .run(sellerOrderId, body.type, reason, createdAt);
-        db.prepare("UPDATE seller_orders SET status = ? WHERE id = ?").run(body.type, sellerOrderId);
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
+      if (sellerOrder.status !== "placed" || sellerOrder.caseType) {
+        throw new HttpError(409, "This order is no longer eligible for a refund or dispute request.");
       }
-      const order = ordersFor(db, buyer.id).find((item) =>
-        item.sellers.some((seller) => seller.id === sellerOrderId));
+      const result = await orders.updateOne({
+        id: order.id,
+        buyerUserId: buyer.id,
+        sellers: { $elemMatch: { id: sellerOrderId, status: "placed", caseType: { $exists: false } } }
+      }, {
+        $set: {
+          "sellers.$.status": body.type,
+          "sellers.$.caseType": body.type,
+          "sellers.$.caseReason": reason,
+          "sellers.$.caseCreatedAt": new Date().toISOString()
+        }
+      });
+      if (!result.modifiedCount) {
+        throw new HttpError(409, "This order is no longer eligible for a refund or dispute request.");
+      }
+      const updated = await orders.findOne({ id: order.id });
       return sendJson(response, 201, {
-        sellerOrder: order.sellers.find((seller) => seller.id === sellerOrderId)
+        sellerOrder: publicSellerOrder(updated.sellers.find((entry) => entry.id === sellerOrderId))
       });
     }
     throw new HttpError(404, "API route not found.");
@@ -836,9 +615,8 @@ function createMarketplaceServer(options = {}) {
   app.use(express.json({ limit: 32 * 1024 }));
   app.use("/api/", (request, response, next) => {
     const url = new URL(request.originalUrl, `http://${request.headers.host || "localhost"}`);
-    handleApi(request, response, url).catch(next);
+    databasePromise.then((db) => handleApi(request, response, url, db)).catch(next);
   });
-
   app.get("/healthz", (request, response) => {
     response.status(200).set({
       "Content-Type": "text/plain; charset=utf-8",
@@ -888,7 +666,11 @@ function createMarketplaceServer(options = {}) {
   });
 
   const server = http.createServer(app);
-  server.on("close", () => db.close());
+  server.ready = databasePromise;
+  server.shutdown = () => client ? client.close() : Promise.resolve();
+  server.on("close", () => {
+    if (client) client.close().catch((error) => console.error(error));
+  });
   return server;
 }
 
@@ -897,9 +679,33 @@ if (require.main === module) {
   const host = process.env.HOST || "127.0.0.1";
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be a valid TCP port.");
   const server = createMarketplaceServer();
-  server.listen(port, host, () => {
-    console.log(`Commonplace is running at http://${host}:${port}`);
-    console.log(`SQLite database: ${DEFAULT_DATABASE}`);
+  server.ready.then(() => {
+    const allowPortFallback = process.env.PORT === undefined;
+    const listen = (candidatePort, attemptsRemaining) => {
+      server.once("error", (error) => {
+        if (error.code === "EADDRINUSE" && allowPortFallback && attemptsRemaining > 0) {
+          const nextPort = candidatePort + 1;
+          console.warn(`Port ${candidatePort} is already in use; trying port ${nextPort}.`);
+          listen(nextPort, attemptsRemaining - 1);
+          return;
+        }
+        console.error(`Could not listen on ${host}:${candidatePort}.`, error);
+        server.shutdown().then(() => {
+          process.exitCode = 1;
+        }).catch((shutdownError) => {
+          console.error("Could not close the MongoDB connection.", shutdownError);
+          process.exitCode = 1;
+        });
+      });
+      server.listen(candidatePort, host, () => {
+        console.log(`Commonplace is running at http://${host}:${candidatePort}`);
+        console.log(`MongoDB database: ${process.env.MONGODB_DB_NAME || DEFAULT_DATABASE_NAME}`);
+      });
+    };
+    listen(port, 9);
+  }).catch((error) => {
+    console.error("Could not connect to MongoDB.", error);
+    process.exitCode = 1;
   });
   const shutdown = () => server.close(() => process.exit(0));
   process.on("SIGINT", shutdown);
